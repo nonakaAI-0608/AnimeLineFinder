@@ -249,20 +249,38 @@ def make_prompt(title: str, terms: list[dict], limit: int = 360) -> str:
     return prefix + '、'.join(chunks) + '。' if chunks else f'日本語アニメ「{title}」の会話。'
 
 
+MAX_EXPANSIONS = 200
+
+
 def expansions(query: str, terms: list[dict]) -> list[str]:
-    """Expand a single complete query matching a registered name/reading/alias."""
+    """Search patterns for a query: a registered name/reading/alias inside the query
+    is swapped for each of its other spellings.
+
+    'ヒバリちゃん' also searches 'ひばりちゃん' and '雲雀丘ちゃん'; a query naming two
+    characters expands both. The longest registered spelling found is swapped, so
+    '花小泉杏' is not treated as '花小泉' + '杏'.
+    """
     q = normalize(query)
     if not q:
         return []
     result = [q]
     for item in terms:
         variations = [item.get('name', ''), item.get('reading', '')]
-        variations.extend(v.strip() for v in item.get('aliases', '').split(','))
-        normalized = [normalize(v) for v in variations if normalize(v)]
-        if q in normalized:
-            for v in normalized:
-                if v not in result:
-                    result.append(v)
+        variations.extend(v.strip() for v in item.get('aliases', '').replace('、', ',').split(','))
+        spellings = list(dict.fromkeys(normalize(v) for v in variations if normalize(v)))
+        if len(spellings) < 2:
+            continue
+        longest_first = sorted(spellings, key=len, reverse=True)
+        for pattern in list(result):
+            found = next((s for s in longest_first if s in pattern), None)
+            if found is None:
+                continue
+            for other in spellings:
+                candidate = pattern.replace(found, other)
+                if candidate not in result:
+                    result.append(candidate)
+            if len(result) >= MAX_EXPANSIONS:
+                return result[:MAX_EXPANSIONS]
     return result
 
 
@@ -278,25 +296,25 @@ def search_cues(cues: list[Cue], phrase: str, terms: list[dict], window: int = 1
         merged = ''.join(normalize(c.text) for c in cues[lo:hi])
         # A match may be found in several overlapping windows; choose earliest cue
         # carrying any part of matching phrase and deduplicate nearby observations.
+        # Every occurrence of every spelling counts: neighbouring cues may use two
+        # different spellings (ひばりちゃん / ヒバリちゃん), or the same one twice.
         for p in patterns:
             at = merged.find(p)
-            if at < 0:
-                continue
-            pos = 0
-            first = lo
-            for k in range(lo, hi):
-                last = pos + len(normalize(cues[k].text))
-                if at < last:
-                    first = k
-                    break
-                pos = last
-            key = (first, p)
-            if key not in seen:
-                seen.add(key)
-                found.append({'start': cues[first].start, 'end': cues[first].end,
-                              'text': cues[first].text, 'context': ' / '.join(c.text for c in cues[max(0, first-1):min(len(cues), first+2)]),
-                              '_first': first})
-            break
+            while at >= 0:
+                pos = 0
+                first = lo
+                for k in range(lo, hi):
+                    last = pos + len(normalize(cues[k].text))
+                    if at < last:
+                        first = k
+                        break
+                    pos = last
+                if first not in seen:
+                    seen.add(first)
+                    found.append({'start': cues[first].start, 'end': cues[first].end,
+                                  'text': cues[first].text, 'context': ' / '.join(c.text for c in cues[max(0, first-1):min(len(cues), first+2)]),
+                                  '_first': first})
+                at = merged.find(p, at + 1)
     # Different patterns can find identical cue. Prevent a clutter of near-identical matches.
     unique = {}
     for f in found:
@@ -424,7 +442,7 @@ class Store:
             corrections[key] = value
         self.save_project()
 
-    def results(self, phrase: str, limit: int = 5000) -> list[dict]:
+    def results(self, phrase: str, limit: int = 5000, use_aliases: bool = True) -> list[dict]:
         rows = []
         for video in self.project['videos']:
             srt = self.srt_path(video['path'])
@@ -441,7 +459,7 @@ class Store:
                         for i, cue in enumerate(cues)
                     ]
                 else:
-                    matching = search_cues(cues, phrase, self.project['terms'])
+                    matching = search_cues(cues, phrase, self.project['terms'] if use_aliases else [])
                 for r in matching:
                     reason = warnings.get(r.get('_first', -1), '')
                     rows.append({**r, 'video': video['path'], 'srt': str(srt),

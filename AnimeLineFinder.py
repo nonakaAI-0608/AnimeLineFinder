@@ -28,7 +28,7 @@ import webbrowser
 
 from core import (Store, VIDEO_EXTS, data_dir, find_engine, find_ffmpeg, find_model_root, format_time,
                   locate_generated_srt, make_command, make_prompt, read_srt, split_cues, write_srt, playback_seek_time)
-from term_import import (ImportErrorUser, annict_search, annict_terms, merge_terms,
+from term_import import (ImportErrorUser, merge_terms,
                          wikipedia_search, wikipedia_terms)
 
 try:
@@ -39,7 +39,7 @@ except ImportError:
     Root = tk.Tk
     HAS_DND = False
 
-VERSION = '1.6.0'
+VERSION = '1.7.0'
 ENGINE_ANIME = 'Anime Whisper（公式モデル・直接利用）'
 ENGINE_PURFVIEW = 'Purfview（Subtitle Edit互換）'
 ENGINE_QWEN = 'Qwen3-ASR ＋ ForcedAligner（高精度・正確な字幕時刻）'
@@ -233,8 +233,9 @@ class ImportPreviewDialog(tk.Toplevel):
         ttk.Label(frame, text='候補をダブルクリックまたはSpaceで選択／解除できます。誤った人物名は外してください。', foreground='#555').pack(anchor='w', pady=(0, 7))
         box = ttk.Frame(frame)
         box.pack(fill='both', expand=True)
-        self.tree = ttk.Treeview(box, columns=('check', 'name', 'reading'), show='headings', selectmode='extended')
-        for col, label, width in [('check', '取込', 55), ('name', '正式表記', 390), ('reading', '読み（取得できた場合）', 340)]:
+        self.tree = ttk.Treeview(box, columns=('check', 'name', 'reading', 'aliases'), show='headings', selectmode='extended')
+        for col, label, width in [('check', '取込', 55), ('name', '正式表記', 230), ('reading', '読み（取得できた場合）', 200),
+                                  ('aliases', '別表記（名字・名前・愛称）', 330)]:
             self.tree.heading(col, text=label)
             self.tree.column(col, width=width, stretch=(col!='check'), anchor=('center' if col=='check' else 'w'))
         self.tree.pack(side='left', fill='both', expand=True)
@@ -242,7 +243,7 @@ class ImportPreviewDialog(tk.Toplevel):
         sb.pack(side='right', fill='y')
         self.tree.configure(yscrollcommand=sb.set)
         for i, t in enumerate(terms):
-            self.tree.insert('', 'end', iid=str(i), values=('☑', t['name'], t.get('reading', '')))
+            self.tree.insert('', 'end', iid=str(i), values=('☑', t['name'], t.get('reading', ''), t.get('aliases', '')))
         self.tree.bind('<Double-1>', self.toggle)
         self.tree.bind('<space>', self.toggle)
         bar = ttk.Frame(frame)
@@ -380,6 +381,9 @@ class AnimeLineFinder(Root):
         self.hide_suspect_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text='疑わしい字幕を隠す', variable=self.hide_suspect_var,
                         command=self.run_search).pack(side='left', padx=(12, 0))
+        self.exact_only_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text='別表記を使用しない', variable=self.exact_only_var,
+                        command=self.run_search).pack(side='left', padx=(12, 0))
         self.search_count = tk.StringVar(value='全セリフを表示中（検索語を入力すると絞り込みます）')
         ttk.Label(root, textvariable=self.search_count).pack(anchor='w', pady=(0, 5))
         box = ttk.Frame(root)
@@ -506,7 +510,7 @@ class AnimeLineFinder(Root):
 
     def _build_terms(self):
         root = self.tab_terms
-        ttk.Label(root, text='作品別の登場人物名・読み・別名を管理します。検索時の別名照合に使われます。',
+        ttk.Label(root, text='作品別の登場人物名・読み・別名を管理します。検索語に含まれる名前は、登録した他の表記でも検索します（例：ヒバリちゃん→ひばりちゃん・雲雀丘ちゃん）。',
                   font=('Meiryo UI', 10)).pack(anchor='w', pady=(0, 4))
         ttk.Label(root, text='※ 公式Anime Whisperには初期プロンプトを渡しません（モデル作者の推奨）。Purfview使用時のみ認識ヒントに利用します。', foreground='#666').pack(anchor='w', pady=(0, 8))
         box = ttk.Frame(root)
@@ -528,8 +532,6 @@ class AnimeLineFinder(Root):
         ttk.Separator(actions, orient='vertical').pack(side='left', fill='y', padx=12)
         self.wiki_import_button = ttk.Button(actions, text='Wikipediaから取得', command=lambda: self.start_term_import('Wikipedia'))
         self.wiki_import_button.pack(side='left', padx=(0, 5))
-        self.annict_import_button = ttk.Button(actions, text='Annictから取得', command=lambda: self.start_term_import('Annict'))
-        self.annict_import_button.pack(side='left', padx=(0, 5))
         self.term_info = tk.StringVar(value='')
         ttk.Label(root, textvariable=self.term_info, foreground='#555').pack(anchor='e', pady=(5, 0))
 
@@ -747,7 +749,7 @@ class AnimeLineFinder(Root):
             self.refresh_terms()
             self.run_search()
             self.nb.select(self.tab_terms)
-            self.status_var.set('新しい作品を追加しました。Wikipedia／Annictから登場人物を取得できます。')
+            self.status_var.set('新しい作品を追加しました。Wikipediaから登場人物を取得できます。')
 
     def rename_project(self):
         name = simpledialog.askstring('作品名を変更', '新しい作品名：', initialvalue=self.store.project['name'], parent=self)
@@ -915,17 +917,8 @@ class AnimeLineFinder(Root):
         if not query or not query.strip():
             return
         token = ''
-        if provider == 'Annict':
-            token = simpledialog.askstring('Annict APIの認証',
-                'Annictの「読み取り専用」の個人用アクセストークンを入力してください。\n'
-                '（このツールには保存されません。他人に教えないでください。）\n'
-                '発行方法：https://annict.com/oauth/applications',
-                show='*', parent=self)
-            if not token:
-                return
         self.import_busy = True
         self.wiki_import_button.configure(state='disabled')
-        self.annict_import_button.configure(state='disabled')
         self.status_var.set(f'{provider}で「{query.strip()}」を検索中…')
         project_id = self.store.project_id
         threading.Thread(target=self._term_import_search_worker,
@@ -933,14 +926,14 @@ class AnimeLineFinder(Root):
 
     def _term_import_search_worker(self, provider, query, token, project_id):
         try:
-            items = wikipedia_search(query) if provider == 'Wikipedia' else annict_search(query, token)
+            items = wikipedia_search(query)
             self.events.put(('import_works', provider, items, token, project_id))
         except Exception as exc:
             self.events.put(('import_error', provider, str(exc), project_id))
 
     def _term_import_fetch_worker(self, provider, item, token, project_id):
         try:
-            terms = wikipedia_terms(item['id']) if provider == 'Wikipedia' else annict_terms(item['id'], token)
+            terms = wikipedia_terms(item['id'])
             self.events.put(('import_terms', provider, item, terms, project_id))
         except Exception as exc:
             self.events.put(('import_error', provider, str(exc), project_id))
@@ -948,7 +941,6 @@ class AnimeLineFinder(Root):
     def _finish_import(self):
         self.import_busy = False
         self.wiki_import_button.configure(state='normal')
-        self.annict_import_button.configure(state='normal')
 
     def _handle_import_works(self, provider, items, token, project_id):
         if project_id != self.store.project_id:
@@ -987,9 +979,9 @@ class AnimeLineFinder(Root):
         self.store.save_project()
         self.refresh_terms()
         self.run_search()
-        self.status_var.set(f'{provider}からの取込：{added}件追加、{updated}件の未入力項目を補完（既存データは保持）')
-        messagebox.showinfo('固有名詞の取り込み完了', f'{added}件追加、{updated}件の未入力項目を補完しました。\n'
-                            '既に登録済みの正式表記・読みは上書きしません。')
+        self.status_var.set(f'{provider}からの取込：{added}件追加、{updated}件に読み・別表記を補完（既存データは保持）')
+        messagebox.showinfo('固有名詞の取り込み完了', f'{added}件追加、{updated}件に読み・別表記を補完しました。\n'
+                            '登録済みの正式表記・読み・別表記は上書きせず、足りない別表記だけを追加します。')
 
     def load_settings(self):
         opts = self.store.settings
@@ -1420,7 +1412,7 @@ class AnimeLineFinder(Root):
         query = self.query_var.get().strip()
         self.search_tree.delete(*self.search_tree.get_children())
         self.search_rows = []
-        rows = self.store.results(query, limit=(5000 if query else None))
+        rows = self.store.results(query, limit=(5000 if query else None), use_aliases=not self.exact_only_var.get())
         if self.hide_suspect_var.get():
             rows = [r for r in rows if not r.get('suspect')]
         self.search_rows = rows
