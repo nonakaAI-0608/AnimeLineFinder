@@ -13,6 +13,7 @@ copy /Y "AnimeWhisper_導入.bat" "dist\AnimeLineFinder\AnimeWhisper_導入.bat"
 copy /Y "qwen_asr_worker.py" "dist\AnimeLineFinder\qwen_asr_worker.py" >nul
 copy /Y "Qwen3ASR_導入.bat" "dist\AnimeLineFinder\Qwen3ASR_導入.bat" >nul
 copy /Y "VAD_追加導入.bat" "dist\AnimeLineFinder\VAD_追加導入.bat" >nul
+xcopy /Y /I /Q "REAPER用" "dist\AnimeLineFinder\REAPER用" >nul
 echo.
 echo Done: dist\AnimeLineFinder\AnimeLineFinder.exe
 echo Run this EXE (the entire dist\AnimeLineFinder folder is required).

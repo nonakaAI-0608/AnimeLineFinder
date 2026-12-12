@@ -28,18 +28,21 @@ import webbrowser
 
 from core import (Store, VIDEO_EXTS, data_dir, find_engine, find_ffmpeg, find_model_root, format_time,
                   locate_generated_srt, make_command, make_prompt, read_srt, split_cues, write_srt, playback_seek_time)
+from clip_export import (AUDIO_EXTS, REAPER_SCRIPT_NAME, aviutl_object, media_duration,
+                         reaper_autostart_registered, reaper_resource_dir, reaper_track_template,
+                         set_reaper_autostart, write_handoff)
 from term_import import (ImportErrorUser, merge_terms,
                          wikipedia_search, wikipedia_terms)
 
 try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
+    from tkinterdnd2 import COPY, DND_FILES, TkinterDnD
     Root = TkinterDnD.Tk
     HAS_DND = True
 except ImportError:
     Root = tk.Tk
     HAS_DND = False
 
-VERSION = '1.7.0'
+VERSION = '1.8.0'
 ENGINE_ANIME = 'Anime Whisper（公式モデル・直接利用）'
 ENGINE_PURFVIEW = 'Purfview（Subtitle Edit互換）'
 ENGINE_QWEN = 'Qwen3-ASR ＋ ForcedAligner（高精度・正確な字幕時刻）'
@@ -311,6 +314,8 @@ class AnimeLineFinder(Root):
         self.search_after_id = None
         self.import_busy = False
         self.preroll_var = tk.StringVar(value=str(self.store.settings.get('play_preroll', 0.5)))
+        self.clip_length_var = tk.StringVar(value=str(self.store.settings.get('clip_length', 5.0)))
+        self.aviutl_fps_var = tk.StringVar(value=str(self.store.settings.get('aviutl_fps', 60)))
         self._ui_style()
         self._build()
         self.refresh_project_list()
@@ -318,6 +323,7 @@ class AnimeLineFinder(Root):
         self.refresh_terms()
         self.load_settings()
         self.run_search()  # Blank search initially lists every line in every episode.
+        self.apply_reaper_autostart()
         self.after(130, self.poll_events)
         self.protocol('WM_DELETE_WINDOW', self.on_close)
 
@@ -389,7 +395,7 @@ class AnimeLineFinder(Root):
         box = ttk.Frame(root)
         box.pack(fill='both', expand=True)
         cols = ('flag', 'episode', 'time', 'speech')
-        self.search_tree = ttk.Treeview(box, columns=cols, show='headings', selectmode='browse')
+        self.search_tree = ttk.Treeview(box, columns=cols, show='headings', selectmode='extended')
         for c, title, width, anchor in [('flag', '確認', 45, 'center'), ('episode', '話数 / 動画', 240, 'w'), ('time', '時刻', 90, 'center'), ('speech', 'セリフ', 620, 'w')]:
             self.search_tree.heading(c, text=title)
             self.search_tree.column(c, width=width, anchor=anchor, stretch=(c == 'speech'))
@@ -423,6 +429,19 @@ class AnimeLineFinder(Root):
                     textvariable=self.preroll_var).pack(side='left')
         ttk.Label(actions, text='秒', foreground='#666').pack(side='left')
         ttk.Label(actions, text='※ 時刻は推定値', foreground='#666').pack(side='right')
+        drag_row = ttk.Frame(root)
+        drag_row.pack(fill='x', pady=(7, 0))
+        ttk.Label(drag_row, text='選択セリフをドラッグ：').pack(side='left')
+        self.reaper_handle = self._drag_handle(drag_row, '♪ REAPERへ（BGM除去音声）', 'reaper')
+        self.aviutl_handle = self._drag_handle(drag_row, '▶ AviUtl2へ（動画）', 'aviutl')
+        ttk.Label(drag_row, text='尺：').pack(side='left', padx=(12, 2))
+        ttk.Spinbox(drag_row, from_=0.5, to=60, increment=0.5, width=5,
+                    textvariable=self.clip_length_var).pack(side='left')
+        ttk.Label(drag_row, text='秒　AviUtl2のフレームレート：').pack(side='left')
+        ttk.Combobox(drag_row, textvariable=self.aviutl_fps_var, width=7,
+                     values=('23.976', '24', '29.97', '30', '59.94', '60')).pack(side='left', padx=(2, 0))
+        ttk.Label(drag_row, text='開始＝字幕の時刻−再生前の余裕（行ごとの補正も反映）。複数行は1秒空けて並べます。',
+                  foreground='#555').pack(side='left', padx=(10, 0))
 
     def _build_transcription(self):
         root = self.tab_transcribe
@@ -432,11 +451,19 @@ class AnimeLineFinder(Root):
         ttk.Button(top, text='フォルダ追加（サブフォルダ含む）', command=self.add_folder).pack(side='left', padx=(0, 4))
         ttk.Button(top, text='選択行を削除', command=self.remove_videos).pack(side='left', padx=(0, 4))
         ttk.Button(top, text='選択動画に既存SRTを取り込む', command=self.import_srt).pack(side='left')
-        cols = ('status', 'file', 'path')
+        audio_row = ttk.Frame(root)
+        audio_row.pack(fill='x', pady=(0, 6))
+        ttk.Button(audio_row, text='BGM除去音声を追加', command=self.add_audio_files).pack(side='left', padx=(0, 4))
+        ttk.Button(audio_row, text='BGM除去音声のフォルダを指定', command=self.add_audio_folder).pack(side='left', padx=(0, 4))
+        ttk.Button(audio_row, text='選択動画の音声を解除', command=self.unlink_audio).pack(side='left')
+        ttk.Label(audio_row, text='ファイル名で動画と対応づけます（例：第01話.mkv ↔ 第01話_vocals.wav）。字幕は動画と共通です。',
+                  foreground='#555').pack(side='left', padx=(10, 0))
+        cols = ('status', 'file', 'audio', 'path')
         tree_box = ttk.Frame(root)
         tree_box.pack(fill='both', expand=True)
         self.video_tree = ttk.Treeview(tree_box, columns=cols, show='headings', selectmode='extended')
-        for key, title, width in [('status', '状態', 120), ('file', '動画ファイル名', 350), ('path', 'フルパス', 520)]:
+        for key, title, width in [('status', '状態', 110), ('file', '動画ファイル名', 300),
+                                  ('audio', 'BGM除去音声', 260), ('path', 'フルパス', 420)]:
             self.video_tree.heading(key, text=title)
             self.video_tree.column(key, width=width, stretch=(key == 'path'))
         self.video_tree.pack(side='left', fill='both', expand=True)
@@ -615,6 +642,21 @@ class AnimeLineFinder(Root):
             inside.pack(fill='x')
             ttk.Entry(inside, textvariable=var).pack(side='left', fill='x', expand=True)
             ttk.Button(inside, text='参照', command=lambda v=var: self.browse_setting(v, 'file')).pack(side='left', padx=(5, 0))
+        reaper_box = ttk.LabelFrame(root, text='REAPER連携（セリフ検索の「♪ REAPERへ」）', padding=9)
+        reaper_box.pack(fill='x', pady=(12, 0))
+        self.reaper_autostart_var = tk.BooleanVar(value=bool(self.store.settings.get('reaper_autostart', True)))
+        row = ttk.Frame(reaper_box)
+        row.pack(fill='x')
+        ttk.Checkbutton(row, text='REAPER起動時に「ドロップ位置に配置」スクリプトを自動で動かす',
+                        variable=self.reaper_autostart_var, command=self.toggle_reaper_autostart).pack(side='left')
+        self.reaper_autostart_label = tk.StringVar(value='')
+        ttk.Label(row, textvariable=self.reaper_autostart_label, foreground='#555').pack(side='left', padx=(6, 0))
+        row = ttk.Frame(reaper_box)
+        row.pack(fill='x', pady=(5, 0))
+        ttk.Button(row, text='スクリプトの場所を開く', command=self.reveal_reaper_script).pack(side='left')
+        ttk.Button(row, text='REAPERの設定フォルダを指定', command=self.choose_reaper_dir).pack(side='left', padx=(5, 0))
+        ttk.Label(row, text='ドロップした位置にセリフを置くためのスクリプトです。設定フォルダの指定はポータブル版のREAPERなどで使います。',
+                  foreground='#555').pack(side='left', padx=(8, 0))
         ttk.Button(root, text='設定を保存', command=self.save_settings).pack(anchor='w', pady=(12, 0))
         ttk.Label(root, text='既存の動画・SRT・登録した固有名詞はそのまま引き継ぎます。\n'
                   '字幕保存先：%LOCALAPPDATA%\\AnimeLineFinder\\works\\作品ID\\srt （Windows）',
@@ -788,7 +830,9 @@ class AnimeLineFinder(Root):
                 state = video.get('status', '完了') if video.get('status') in ('完了', 'SRT取込済') else '字幕あり'
             else:
                 state = video.get('status', '未処理')
-            tree.insert('', 'end', iid=str(i), values=(state, source.name, str(source)))
+            audio = video.get('audio', '')
+            audio_label = (Path(audio).name if Path(audio).is_file() else '（見つかりません）' + Path(audio).name) if audio else ''
+            tree.insert('', 'end', iid=str(i), values=(state, source.name, audio_label, str(source)))
         self.status_var.set(f'{self.store.project["name"]}：動画{len(self.store.project["videos"])}件')
 
     def on_drop(self, event):
@@ -796,7 +840,17 @@ class AnimeLineFinder(Root):
             files = self.tk.splitlist(event.data)
         except tk.TclError:
             files = [event.data]
-        self.add_media_paths(files)
+        # Ignore our own REAPER/AviUtl2 hand-off files when a drag ends back on this window.
+        handoff = os.path.normcase(str(self.store.root / 'handoff'))
+        files = [f for f in files if not os.path.normcase(str(Path(f).parent)) == handoff]
+        if not files:
+            return
+        audio = [f for f in files if Path(f).suffix.lower() in AUDIO_EXTS]
+        others = [f for f in files if f not in audio]
+        if others:
+            self.add_media_paths(others)
+        if audio or any(Path(f).is_dir() for f in others):
+            self.link_audio_paths(audio + [f for f in others if Path(f).is_dir()], quiet_if_none=not audio)
         self.nb.select(self.tab_transcribe)
 
     def add_media_paths(self, files):
@@ -817,6 +871,52 @@ class AnimeLineFinder(Root):
         folder = filedialog.askdirectory(parent=self, title='作品の動画があるフォルダを選択')
         if folder:
             self.add_media_paths([folder])
+
+    def add_audio_files(self):
+        files = filedialog.askopenfilenames(parent=self, title='BGMを除去した音声ファイルを選択',
+                                            filetypes=[('音声ファイル', ' '.join('*' + e for e in sorted(AUDIO_EXTS))),
+                                                       ('すべて', '*.*')])
+        if files:
+            self.link_audio_paths(files)
+
+    def add_audio_folder(self):
+        folder = filedialog.askdirectory(parent=self, title='BGMを除去した音声があるフォルダを選択')
+        if folder:
+            self.link_audio_paths([folder])
+
+    def link_audio_paths(self, paths, quiet_if_none=False):
+        linked, unmatched = self.store.link_audio(paths)
+        self.refresh_videos()
+        if linked:
+            self.run_search()
+        if not linked:
+            if not quiet_if_none:
+                messagebox.showinfo('BGM除去音声', '動画と同じ名前で始まる音声ファイルが見つかりませんでした。\n'
+                                    '例：第01話.mkv には 第01話.wav や 第01話_vocals.wav が対応します。')
+            return
+        self.log(f'BGM除去音声を {len(linked)} 件の動画に対応づけました。'
+                 + (f'（対応する動画がない音声 {len(unmatched)} 件）' if unmatched else ''))
+        threading.Thread(target=self.check_audio_lengths, args=([dict(v) for v in linked],), daemon=True).start()
+
+    def check_audio_lengths(self, videos):
+        """Warn when a voice file is not the same length as its video (then the times may not match)."""
+        ffmpeg = self.store.settings.get('ffmpeg', '') or find_ffmpeg(self.store.settings.get('exe', ''))
+        for video in videos:
+            a = media_duration(ffmpeg, video['path'])
+            b = media_duration(ffmpeg, video['audio'])
+            if a is not None and b is not None and abs(a - b) > 0.5:
+                self.events.put(('log', f'⚠ 長さが違います：{Path(video["path"]).name}（{a:.1f}秒）と '
+                                        f'{Path(video["audio"]).name}（{b:.1f}秒）。時刻がずれる可能性があります。'))
+
+    def unlink_audio(self):
+        videos = self.selected_videos()
+        if not videos:
+            messagebox.showinfo('BGM除去音声', '解除する動画を選択してください。')
+            return
+        count = self.store.unlink_audio(videos)
+        self.refresh_videos()
+        self.run_search()
+        self.log(f'BGM除去音声の対応づけを {count} 件解除しました（音声ファイル自体は削除しません）。')
 
     def selected_videos(self):
         selected = []
@@ -1117,6 +1217,11 @@ class AnimeLineFinder(Root):
         except (ValueError, TypeError):
             messagebox.showerror('VAD設定', 'VADのしきい値は0.15～0.85の数字にしてください。')
             return False
+        try:
+            clip_length, aviutl_fps = self._clip_settings()
+        except ValueError as exc:
+            messagebox.showerror('ドラッグ設定', str(exc))
+            return False
         self.store.settings.update({'engine': ENGINE_KEYS.get(self.engine_var.get(), 'anime_whisper'),
                                     'qwen_model': self.qwen_model_key(),
                                     'exe': self.exe_var.get().strip(), 'model_dir': self.model_dir_var.get().strip(),
@@ -1126,7 +1231,9 @@ class AnimeLineFinder(Root):
                                     'play_preroll': self._preroll(),
                                     'no_repeat_ngram_size': int(self.repeat_guard_var.get()),
                                     'vad_enabled': self.vad_var.get(), 'vad_threshold': vad_threshold,
-                                    'skip_songs': self.skip_songs_var.get()})
+                                    'skip_songs': self.skip_songs_var.get(),
+                                    'clip_length': clip_length, 'aviutl_fps': aviutl_fps,
+                                    'reaper_autostart': self.reaper_autostart_var.get()})
         self.store.save_settings()
         self.status_var.set('設定を保存しました')
         return True
@@ -1435,6 +1542,153 @@ class AnimeLineFinder(Root):
             return self.search_rows[int(ids[0])]
         except (ValueError, IndexError):
             return None
+
+    def selected_results(self):
+        rows = []
+        for iid in self.search_tree.selection():
+            try:
+                rows.append(self.search_rows[int(iid)])
+            except (ValueError, IndexError):
+                pass
+        return rows
+
+    def _drag_handle(self, parent, text, target):
+        handle = tk.Label(parent, text=text, relief='raised', borderwidth=1, padx=10, pady=3,
+                          background='#e6ecf7', cursor='fleur' if HAS_DND else 'hand2')
+        handle.pack(side='left', padx=(4, 0))
+        if HAS_DND:
+            handle.drag_source_register(1, DND_FILES)
+            handle.dnd_bind('<<DragInitCmd>>', lambda _e, t=target: self._drag_init(t))
+        # Clicking (or no drag support) shows the file in Explorer so it can be dragged from there.
+        handle.bind('<ButtonRelease-1>', lambda _e, t=target: self._reveal_handoff(t))
+        return handle
+
+    def reaper_script(self) -> Path:
+        return app_folder() / 'REAPER用' / REAPER_SCRIPT_NAME
+
+    def apply_reaper_autostart(self, announce=False):
+        """Keep REAPER's __startup.lua in line with the checkbox (also repairs a moved folder)."""
+        enabled = self.reaper_autostart_var.get()
+        folder = reaper_resource_dir(self.store.settings.get('reaper_dir', ''))
+        script = self.reaper_script()
+        if folder is None:
+            self.reaper_autostart_label.set('（REAPERの設定フォルダが見つかりません）' if enabled else '')
+            if announce and enabled:
+                messagebox.showinfo('REAPERの自動起動', 'REAPERの設定フォルダ（reaper.ini がある場所）が見つかりませんでした。\n'
+                                    'ポータブル版などの場合は「REAPERの設定フォルダを指定」で選んでください。')
+            return
+        if enabled and not script.is_file():
+            self.reaper_autostart_label.set('（スクリプトが見つかりません）')
+            return
+        try:
+            changed = set_reaper_autostart(folder, script, enabled)
+        except OSError as exc:
+            self.reaper_autostart_label.set('（登録に失敗しました）')
+            self.log(f'REAPERの自動起動の設定に失敗しました：{exc}')
+            return
+        on = enabled and reaper_autostart_registered(folder, script)
+        self.reaper_autostart_label.set('登録済み（次回のREAPER起動から有効）' if on and changed else
+                                        '登録済み' if on else '')
+        if changed:
+            self.log(('REAPERの自動起動に登録しました：' if enabled else 'REAPERの自動起動を解除しました：')
+                     + str(folder / 'Scripts' / '__startup.lua'))
+
+    def toggle_reaper_autostart(self):
+        self.store.settings['reaper_autostart'] = self.reaper_autostart_var.get()
+        self.store.save_settings()
+        self.apply_reaper_autostart(announce=True)
+
+    def choose_reaper_dir(self):
+        folder = filedialog.askdirectory(parent=self, title='REAPERの設定フォルダ（reaper.ini がある場所）を選択')
+        if not folder:
+            return
+        if not (Path(folder) / 'reaper.ini').is_file():
+            messagebox.showwarning('REAPERの設定フォルダ', 'reaper.ini がありません。REAPERの「Options」→'
+                                   '「Show REAPER resource path in explorer/finder」で開くフォルダを選んでください。')
+            return
+        old = reaper_resource_dir(self.store.settings.get('reaper_dir', ''))
+        if old and os.path.normcase(str(old)) != os.path.normcase(folder):
+            try:
+                set_reaper_autostart(old, self.reaper_script(), False)  # leave nothing behind in the old one
+            except OSError:
+                pass
+        self.store.settings['reaper_dir'] = folder
+        self.store.save_settings()
+        self.apply_reaper_autostart(announce=True)
+
+    def reveal_reaper_script(self):
+        script = self.reaper_script()
+        if script.is_file():
+            subprocess.Popen(['explorer', '/select,', str(script)])
+        else:
+            messagebox.showinfo('REAPER用スクリプト', f'スクリプトが見つかりません：\n{script}')
+
+    def _clip_settings(self):
+        try:
+            length = float(self.clip_length_var.get())
+            fps = float(self.aviutl_fps_var.get())
+            if not (0.1 <= length <= 600) or not (1 <= fps <= 240):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ValueError('尺は0.1～600秒、フレームレートは1～240の数字にしてください。')
+        return length, fps
+
+    def make_handoff(self, target):
+        """Write the REAPER / AviUtl2 file for the selected lines; returns (path, notes) or raises ValueError."""
+        rows = self.selected_results()
+        if not rows:
+            raise ValueError('検索結果からセリフを選択してください（Ctrl・Shiftで複数選択）。')
+        length, fps = self._clip_settings()
+        notes = []
+        clips = []
+        # Look up the audio now: links added after the search must count too.
+        current_audio = {os.path.normcase(v['path']): v.get('audio', '') for v in self.store.project['videos']}
+        for row in rows:
+            offset = playback_seek_time(row['start'], self._preroll(), self.store.get_playback_adjustment(row))
+            media = row['video']
+            if target == 'reaper':
+                audio = current_audio.get(os.path.normcase(row['video']), '')
+                if audio and Path(audio).is_file():
+                    media = audio
+                elif audio:
+                    notes.append(f'{row["episode"]}：BGM除去音声が見つからないため動画の音声を使います')
+                else:
+                    notes.append(f'{row["episode"]}：BGM除去音声が未設定のため動画の音声を使います')
+            if not Path(media).is_file():
+                raise ValueError(f'元のファイルが見つかりません：\n{media}')
+            clips.append({'path': media, 'offset': offset, 'length': length,
+                          'name': f'{row["episode"]} {format_time(row["start"])} {row["text"]}'})
+        first = rows[0]
+        stem = f'{first["episode"]}_{format_time(first["start"]).replace(":", "")}' + (f'_他{len(rows) - 1}件' if len(rows) > 1 else '')
+        folder = self.store.root / 'handoff'
+        if target == 'reaper':
+            path = write_handoff(folder, stem, '.RTrackTemplate', reaper_track_template(clips, self.store.project['name']))
+        else:
+            path = write_handoff(folder, stem, '.object', aviutl_object(clips, fps))
+        return path, sorted(set(notes))
+
+    def _drag_init(self, target):
+        try:
+            path, notes = self.make_handoff(target)
+        except ValueError as exc:
+            self.status_var.set(str(exc).replace('\n', ' '))
+            return 'refuse_drop'
+        self.status_var.set(('REAPER' if target == 'reaper' else 'AviUtl2') + f'へ渡します：{path.name}'
+                            + ('（' + '／'.join(notes) + '）' if notes else ''))
+        return (COPY, DND_FILES, '{%s}' % path)
+
+    def _reveal_handoff(self, target):
+        if HAS_DND:
+            self.status_var.set('このボタンをREAPER／AviUtl2のタイムラインへドラッグしてください。')
+            return
+        try:
+            path, notes = self.make_handoff(target)
+        except ValueError as exc:
+            messagebox.showinfo('ドラッグ', str(exc))
+            return
+        subprocess.Popen(['explorer', '/select,', str(path)])
+        self.status_var.set(f'{path.name} を作成しました。エクスプローラーからドラッグしてください。'
+                            + ('（' + '／'.join(notes) + '）' if notes else ''))
 
     def _set_detail(self, text):
         self.detail['state'] = 'normal'

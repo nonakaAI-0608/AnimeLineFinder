@@ -413,6 +413,34 @@ class Store:
             self.save_project()
         return added
 
+    def link_audio(self, paths: Iterable[str | Path]) -> tuple[list[dict], list[Path]]:
+        """Attach separated-voice (BGM removed) audio to videos by file name.
+
+        The subtitles stay shared: the audio is made from the same video, so the times match.
+        Returns (videos that got audio, audio files that matched no video).
+        """
+        from clip_export import collect_audio, match_audio
+        audio = collect_audio(paths)
+        pairs = match_audio([v['path'] for v in self.project['videos']], audio)
+        linked = []
+        for video in self.project['videos']:
+            if video['path'] in pairs:
+                video['audio'] = pairs[video['path']]
+                linked.append(video)
+        if linked:
+            self.save_project()
+        used = {os.path.normcase(p) for p in pairs.values()}
+        return linked, [a for a in audio if os.path.normcase(str(a)) not in used]
+
+    def unlink_audio(self, videos: Iterable[dict]) -> int:
+        count = 0
+        for video in videos:
+            if video.pop('audio', None):
+                count += 1
+        if count:
+            self.save_project()
+        return count
+
     def srt_path(self, video_path: str) -> Path:
         stem = re.sub(r'[<>:"/\\|?*]', '_', Path(video_path).stem)[:60]
         ident = hashlib.sha1(os.path.normcase(video_path).encode('utf-8')).hexdigest()[:12]
@@ -462,7 +490,7 @@ class Store:
                     matching = search_cues(cues, phrase, self.project['terms'] if use_aliases else [])
                 for r in matching:
                     reason = warnings.get(r.get('_first', -1), '')
-                    rows.append({**r, 'video': video['path'], 'srt': str(srt),
+                    rows.append({**r, 'video': video['path'], 'audio': video.get('audio', ''), 'srt': str(srt),
                                  'episode': Path(video['path']).stem,
                                  'suspect_reason': reason, 'suspect': bool(reason)})
                     if limit is not None and len(rows) >= limit:
