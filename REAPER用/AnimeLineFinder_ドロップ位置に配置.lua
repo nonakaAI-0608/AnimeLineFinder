@@ -11,6 +11,7 @@
 --         手動で使う場合は、REAPERの「アクション」→「アクションリストを表示」→「新規アクション」→
 --         「ReaScriptを読み込み」でこのファイルを選んで実行します。もう一度実行するとオフになります。
 --         （手動で動かした分はREAPERを閉じるとオフに戻ります）
+-- 起動した時点ですでにある AnimeLineFinder のトラックは動かしません（目印だけ消します）。
 -- js_ReaScriptAPI（ReaPackで入手）があると、トラック名の欄などタイムライン以外へのドロップを区別できます。
 
 local EXT_KEY = 'P_EXT:AnimeLineFinder'
@@ -60,21 +61,47 @@ local function place(track, t)
   reaper.Undo_EndBlock('AnimeLineFinder: ドロップ位置へ移動', 4)
 end
 
+-- Only a track that has just appeared in the same project was dropped now. Tracks that are
+-- already there when the script starts, or that come with a project being opened (REAPER
+-- often loads the last project after __startup.lua has started this script), may carry a
+-- mark saved before this script was running: for them the mouse position means nothing,
+-- so their mark is only cleared and they stay where they are.
+local known_guids = nil  -- GUIDs of every track ever seen in the current project
+-- (kept after a track is deleted, so one brought back by Undo/Redo with its old mark stays put)
+local known_project = nil
+
+local function project_key()
+  local proj, path = reaper.EnumProjects(-1)
+  return tostring(proj) .. '|' .. tostring(path or '')
+end
+
 local function check()
   local n = reaper.CountTracks(0)
+  local key = project_key()
+  if key ~= known_project then
+    known_project = key
+    known_guids = nil   -- another project (or tab): treat like the first scan
+    known_tracks = -1
+  end
   if n ~= known_tracks then
     known_tracks = n
+    local first_scan = known_guids == nil
+    local seen = known_guids or {}
     for i = 0, n - 1 do
       local track = reaper.GetTrack(0, i)
+      local guid = reaper.GetTrackGUID(track)
+      local is_new = not first_scan and not seen[guid]
+      seen[guid] = true
       local ok, mark = reaper.GetSetMediaTrackInfo_String(track, EXT_KEY, '', false)
       if ok and mark == 'drop' then
         reaper.GetSetMediaTrackInfo_String(track, EXT_KEY, '', true) -- handle each drop once
-        local t = mouse_time()
+        local t = is_new and mouse_time()
         if t then
           place(track, t)
         end
       end
     end
+    known_guids = seen
   end
   reaper.defer(check)
 end

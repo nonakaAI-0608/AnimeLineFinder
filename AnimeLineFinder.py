@@ -26,9 +26,11 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import webbrowser
 
-from core import (Store, VIDEO_EXTS, data_dir, find_engine, find_ffmpeg, find_model_root, format_time,
+import soft_theme
+from core import (Store, write_results_csv, VIDEO_EXTS, data_dir, find_engine, find_ffmpeg, find_model_root, format_time,
                   locate_generated_srt, make_command, make_prompt, read_srt, split_cues, write_srt, playback_seek_time)
-from clip_export import (AUDIO_EXTS, REAPER_SCRIPT_NAME, aviutl_object, media_duration,
+from clip_export import (AUDIO_EXTS, REAPER_SCRIPT_NAME, aviutl_object, aviutl_separate_setting,
+                         media_duration, media_streams,
                          reaper_autostart_registered, reaper_resource_dir, reaper_track_template,
                          set_reaper_autostart, write_handoff)
 from term_import import (ImportErrorUser, merge_terms,
@@ -42,7 +44,8 @@ except ImportError:
     Root = tk.Tk
     HAS_DND = False
 
-VERSION = '1.8.0'
+VERSION = '1.9.3'
+SUSPECT_BG = '#FBEBB4'  # amber: distinct from the selected row (soft_theme.ACCENT_SOFT)
 ENGINE_ANIME = 'Anime Whisper（公式モデル・直接利用）'
 ENGINE_PURFVIEW = 'Purfview（Subtitle Edit互換）'
 ENGINE_QWEN = 'Qwen3-ASR ＋ ForcedAligner（高精度・正確な字幕時刻）'
@@ -152,11 +155,11 @@ class TermDialog(tk.Toplevel):
             self.vars[key] = var
             if i == 0:
                 entry.focus_set()
-        ttk.Label(frame, text='読みと別表記は省略できます。', foreground='#666').grid(row=6, sticky='w', pady=(6, 12))
+        ttk.Label(frame, text='読みと別表記は省略できます。', style='Muted.TLabel').grid(row=6, sticky='w', pady=(6, 12))
         buttons = ttk.Frame(frame)
         buttons.grid(row=7, sticky='e')
         ttk.Button(buttons, text='キャンセル', command=self.destroy).pack(side='right', padx=(6, 0))
-        ttk.Button(buttons, text='保存', command=self.confirm).pack(side='right')
+        ttk.Button(buttons, text='保存', command=self.confirm, style='Accent.TButton').pack(side='right')
         self.bind('<Return>', lambda _e: self.confirm())
         self.bind('<Escape>', lambda _e: self.destroy())
         self.grab_set()
@@ -183,8 +186,8 @@ class ChooseArticleDialog(tk.Toplevel):
         self.protocol('WM_DELETE_WINDOW', self.cancel)
         outer = ttk.Frame(self, padding=13)
         outer.pack(fill='both', expand=True)
-        ttk.Label(outer, text='登録したい作品に対応する記事を選択してください。', font=('Meiryo UI', 10)).pack(anchor='w', pady=(0, 6))
-        self.listbox = tk.Listbox(outer, font=('Meiryo UI', 10), activestyle='dotbox', exportselection=False)
+        ttk.Label(outer, text='登録したい作品に対応する記事を選択してください。').pack(anchor='w', pady=(0, 6))
+        self.listbox = tk.Listbox(outer, exportselection=False)
         self.listbox.pack(fill='both', expand=True)
         for item in items:
             self.listbox.insert('end', item['title'])
@@ -196,7 +199,7 @@ class ChooseArticleDialog(tk.Toplevel):
         buttonrow.pack(fill='x', pady=(10, 0))
         ttk.Button(buttonrow, text='掲載ページをブラウザで確認', command=self.open_url).pack(side='left')
         ttk.Button(buttonrow, text='キャンセル', command=self.cancel).pack(side='right')
-        ttk.Button(buttonrow, text='この作品を選択', command=self.confirm).pack(side='right', padx=(0, 8))
+        ttk.Button(buttonrow, text='この作品を選択', command=self.confirm, style='Accent.TButton').pack(side='right', padx=(0, 8))
         self.grab_set()
         self.focus_set()
 
@@ -232,8 +235,8 @@ class ImportPreviewDialog(tk.Toplevel):
         self.protocol('WM_DELETE_WINDOW', self.cancel)
         frame = ttk.Frame(self, padding=12)
         frame.pack(fill='both', expand=True)
-        ttk.Label(frame, text=f'{title} ／ 取得候補：{len(terms)}件', font=('Meiryo UI', 11, 'bold')).pack(anchor='w', pady=(0, 5))
-        ttk.Label(frame, text='候補をダブルクリックまたはSpaceで選択／解除できます。誤った人物名は外してください。', foreground='#555').pack(anchor='w', pady=(0, 7))
+        ttk.Label(frame, text=f'{title} ／ 取得候補：{len(terms)}件', font=self.master._soft_theme.bold).pack(anchor='w', pady=(0, 5))
+        ttk.Label(frame, text='候補をダブルクリックまたはSpaceで選択／解除できます。誤った人物名は外してください。', style='Muted.TLabel').pack(anchor='w', pady=(0, 7))
         box = ttk.Frame(frame)
         box.pack(fill='both', expand=True)
         self.tree = ttk.Treeview(box, columns=('check', 'name', 'reading', 'aliases'), show='headings', selectmode='extended')
@@ -258,7 +261,7 @@ class ImportPreviewDialog(tk.Toplevel):
         ttk.Button(bar, text='全解除', command=lambda: self.select_all(False)).pack(side='left', padx=(0, 5))
         ttk.Button(bar, text='元ページを開く', command=lambda: webbrowser.open(self.url)).pack(side='left')
         ttk.Button(bar, text='キャンセル', command=self.cancel).pack(side='right')
-        ttk.Button(bar, text='チェックした候補を登録', command=self.confirm).pack(side='right', padx=(0, 8))
+        ttk.Button(bar, text='チェックした候補を登録', command=self.confirm, style='Accent.TButton').pack(side='right', padx=(0, 8))
         self.grab_set()
         self.focus_set()
 
@@ -301,9 +304,10 @@ class ImportPreviewDialog(tk.Toplevel):
 class AnimeLineFinder(Root):
     def __init__(self):
         super().__init__()
+        soft_theme.apply(self)
         self.title('Anime Line Finder — アニメ台詞検索')
-        self.geometry('1150x780')
-        self.minsize(860, 610)
+        self.geometry('1210x860')
+        self.minsize(1205, 796)
         self.store = Store()
         self.events = queue.Queue()
         self.worker = None
@@ -328,23 +332,21 @@ class AnimeLineFinder(Root):
         self.protocol('WM_DELETE_WINDOW', self.on_close)
 
     def _ui_style(self):
-        style = ttk.Style(self)
-        if sys.platform == 'win32' and 'vista' in style.theme_names():
-            style.theme_use('vista')
-        elif 'clam' in style.theme_names():
-            style.theme_use('clam')
-        style.configure('Title.TLabel', font=('Meiryo UI', 15, 'bold'))
-        style.configure('Subtitle.TLabel', font=('Meiryo UI', 9))
-        style.configure('Treeview', rowheight=27)
-        style.configure('TNotebook.Tab', padding=(16, 8))
+        # Classic tk widgets that the theme does not cover (tkinter's own input dialog).
+        for name, value in {'Label.background': soft_theme.BG, 'Label.foreground': soft_theme.INK,
+                            'Frame.background': soft_theme.BG}.items():
+            self.option_add('*' + name, value)
 
     def _build(self):
-        wrapper = ttk.Frame(self, padding=(14, 12))
+        wrapper = ttk.Frame(self, padding=(16, 8))
         wrapper.pack(fill='both', expand=True)
+        # Packed first at the bottom, so a small window never hides the status line.
+        self.status_var = tk.StringVar(value='準備完了')
+        ttk.Label(wrapper, textvariable=self.status_var, anchor='w', style='Status.TLabel').pack(side='bottom', fill='x', pady=(4, 0))
         ttk.Label(wrapper, text='Anime Line Finder', style='Title.TLabel').pack(anchor='w')
-        ttk.Label(wrapper, text='動画から日本語字幕を自動作成し、作品内のセリフを横断検索します。', style='Subtitle.TLabel').pack(anchor='w', pady=(1, 10))
+        ttk.Label(wrapper, text='動画から日本語字幕を自動作成し、作品内のセリフを横断検索します。', style='Muted.TLabel').pack(anchor='w', pady=(0, 6))
         project_row = ttk.Frame(wrapper)
-        project_row.pack(fill='x', pady=(0, 10))
+        project_row.pack(fill='x', pady=(0, 6))
         ttk.Label(project_row, text='作品：').pack(side='left')
         self.project_combo = ttk.Combobox(project_row, width=30, state='readonly')
         self.project_combo.pack(side='left', padx=(2, 8))
@@ -354,10 +356,10 @@ class AnimeLineFinder(Root):
         ttk.Button(project_row, text='作品を削除', command=self.delete_project).pack(side='left')
         self.nb = ttk.Notebook(wrapper)
         self.nb.pack(fill='both', expand=True)
-        self.tab_search = ttk.Frame(self.nb, padding=8)
-        self.tab_transcribe = ttk.Frame(self.nb, padding=8)
-        self.tab_terms = ttk.Frame(self.nb, padding=8)
-        self.tab_settings = ttk.Frame(self.nb, padding=8)
+        self.tab_search = ttk.Frame(self.nb, padding=(6, 4))
+        self.tab_transcribe = ttk.Frame(self.nb, padding=(6, 4))
+        self.tab_terms = ttk.Frame(self.nb, padding=(6, 4))
+        self.tab_settings = ttk.Frame(self.nb, padding=(6, 4))
         self.nb.add(self.tab_search, text='セリフ検索')
         self.nb.add(self.tab_transcribe, text='動画・文字起こし')
         self.nb.add(self.tab_terms, text='登場人物・固有名詞')
@@ -366,8 +368,6 @@ class AnimeLineFinder(Root):
         self._build_transcription()
         self._build_terms()
         self._build_settings()
-        self.status_var = tk.StringVar(value='準備完了')
-        ttk.Label(wrapper, textvariable=self.status_var, anchor='w').pack(fill='x', pady=(7, 0))
         if HAS_DND:
             self.drop_target_register(DND_FILES)
             self.dnd_bind('<<Drop>>', self.on_drop)
@@ -378,11 +378,11 @@ class AnimeLineFinder(Root):
         bar.pack(fill='x', pady=(0, 7))
         ttk.Label(bar, text='検索するセリフ：').pack(side='left')
         self.query_var = tk.StringVar()
-        entry = ttk.Entry(bar, textvariable=self.query_var, font=('Meiryo UI', 11))
+        entry = ttk.Entry(bar, textvariable=self.query_var)
         entry.pack(side='left', fill='x', expand=True, padx=(3, 8))
         entry.bind('<KeyRelease>', self.queue_search)
         entry.bind('<Return>', lambda _e: self.run_search())
-        ttk.Button(bar, text='検索', command=self.run_search).pack(side='left')
+        ttk.Button(bar, text='検索', command=self.run_search, style='Accent.TButton').pack(side='left')
         ttk.Button(bar, text='CSV出力', command=self.export_csv).pack(side='left', padx=(6, 0))
         self.hide_suspect_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text='疑わしい字幕を隠す', variable=self.hide_suspect_var,
@@ -390,12 +390,26 @@ class AnimeLineFinder(Root):
         self.exact_only_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text='別表記を使用しない', variable=self.exact_only_var,
                         command=self.run_search).pack(side='left', padx=(12, 0))
+        options = ttk.Frame(root)
+        options.pack(fill='x', pady=(0, 5))
+        self.regex_var = tk.BooleanVar(value=bool(self.store.settings.get('search_regex', False)))
+        ttk.Checkbutton(options, text='正規表現で検索（例：おはよう|こんにちは、^ねえ）', variable=self.regex_var,
+                        command=self._search_option_changed).pack(side='left')
+        self.multi_project_var = tk.BooleanVar(value=bool(self.store.settings.get('search_multi_project', False)))
+        ttk.Checkbutton(options, text='複数の作品をまとめて検索', variable=self.multi_project_var,
+                        command=self._search_option_changed).pack(side='left', padx=(16, 0))
+        self.search_projects_button = ttk.Menubutton(options, text='対象の作品')
+        self.search_projects_menu = tk.Menu(self.search_projects_button, tearoff=False,
+                                            postcommand=self._fill_search_projects_menu)
+        self.search_projects_button['menu'] = self.search_projects_menu
+        self.search_projects_button.pack(side='left', padx=(6, 0))
+        self._search_project_vars = {}
         self.search_count = tk.StringVar(value='全セリフを表示中（検索語を入力すると絞り込みます）')
         ttk.Label(root, textvariable=self.search_count).pack(anchor='w', pady=(0, 5))
         box = ttk.Frame(root)
         box.pack(fill='both', expand=True)
         cols = ('flag', 'episode', 'time', 'speech')
-        self.search_tree = ttk.Treeview(box, columns=cols, show='headings', selectmode='extended')
+        self.search_tree = ttk.Treeview(box, columns=cols, show='headings', selectmode='extended', height=4)
         for c, title, width, anchor in [('flag', '確認', 45, 'center'), ('episode', '話数 / 動画', 240, 'w'), ('time', '時刻', 90, 'center'), ('speech', 'セリフ', 620, 'w')]:
             self.search_tree.heading(c, text=title)
             self.search_tree.column(c, width=width, anchor=anchor, stretch=(c == 'speech'))
@@ -403,12 +417,12 @@ class AnimeLineFinder(Root):
         self.search_tree.configure(yscrollcommand=vs.set)
         self.search_tree.pack(side='left', fill='both', expand=True)
         vs.pack(side='right', fill='y')
-        self.search_tree.tag_configure('suspect', background='#fff0d7')
+        self.search_tree.tag_configure('suspect', background=SUSPECT_BG)
         self.search_tree.bind('<<TreeviewSelect>>', self.show_detail)
         self.search_tree.bind('<Double-1>', lambda _e: self.play_selection())
         self.search_tree.bind('<Control-c>', lambda _e: self.copy_selected())
         ttk.Label(root, text='選択行の前後のセリフ：').pack(anchor='w', pady=(8, 2))
-        self.detail = tk.Text(root, height=4, wrap='word', font=('Meiryo UI', 10), state='disabled', background='#f7f8fb')
+        self.detail = tk.Text(root, height=3, wrap='word', state='disabled')
         self.detail.pack(fill='x')
         adjust_row = ttk.Frame(root)
         adjust_row.pack(fill='x', pady=(6, 0))
@@ -418,7 +432,7 @@ class AnimeLineFinder(Root):
         ttk.Button(adjust_row, text='0.5秒早く', command=lambda: self.adjust_playback(-0.5)).pack(side='left', padx=(4, 0))
         ttk.Button(adjust_row, text='0.5秒遅く', command=lambda: self.adjust_playback(0.5)).pack(side='left', padx=(4, 0))
         ttk.Button(adjust_row, text='補正をリセット', command=self.reset_playback).pack(side='left', padx=(4, 0))
-        ttk.Label(adjust_row, text='補正値はこのセリフだけに保存', foreground='#555').pack(side='left', padx=(9, 0))
+        ttk.Label(adjust_row, text='補正値はこのセリフだけに保存', style='Muted.TLabel').pack(side='left', padx=(9, 0))
         actions = ttk.Frame(root)
         actions.pack(fill='x', pady=(7, 0))
         ttk.Button(actions, text='▶ 該当場面を再生（ダブルクリック）', command=self.play_selection).pack(side='left')
@@ -427,8 +441,8 @@ class AnimeLineFinder(Root):
         ttk.Label(actions, text='再生前の余裕：').pack(side='left', padx=(14, 2))
         ttk.Spinbox(actions, from_=0, to=5, increment=0.5, width=4,
                     textvariable=self.preroll_var).pack(side='left')
-        ttk.Label(actions, text='秒', foreground='#666').pack(side='left')
-        ttk.Label(actions, text='※ 時刻は推定値', foreground='#666').pack(side='right')
+        ttk.Label(actions, text='秒', style='Muted.TLabel').pack(side='left')
+        ttk.Label(actions, text='※ 時刻は推定値', style='Muted.TLabel').pack(side='right')
         drag_row = ttk.Frame(root)
         drag_row.pack(fill='x', pady=(7, 0))
         ttk.Label(drag_row, text='選択セリフをドラッグ：').pack(side='left')
@@ -441,7 +455,7 @@ class AnimeLineFinder(Root):
         ttk.Combobox(drag_row, textvariable=self.aviutl_fps_var, width=7,
                      values=('23.976', '24', '29.97', '30', '59.94', '60')).pack(side='left', padx=(2, 0))
         ttk.Label(drag_row, text='開始＝字幕の時刻−再生前の余裕（行ごとの補正も反映）。複数行は1秒空けて並べます。',
-                  foreground='#555').pack(side='left', padx=(10, 0))
+                  style='Muted.TLabel', wraplength=300).pack(side='left', padx=(10, 0))
 
     def _build_transcription(self):
         root = self.tab_transcribe
@@ -457,11 +471,11 @@ class AnimeLineFinder(Root):
         ttk.Button(audio_row, text='BGM除去音声のフォルダを指定', command=self.add_audio_folder).pack(side='left', padx=(0, 4))
         ttk.Button(audio_row, text='選択動画の音声を解除', command=self.unlink_audio).pack(side='left')
         ttk.Label(audio_row, text='ファイル名で動画と対応づけます（例：第01話.mkv ↔ 第01話_vocals.wav）。字幕は動画と共通です。',
-                  foreground='#555').pack(side='left', padx=(10, 0))
+                  style='Muted.TLabel').pack(side='left', padx=(10, 0))
         cols = ('status', 'file', 'audio', 'path')
         tree_box = ttk.Frame(root)
         tree_box.pack(fill='both', expand=True)
-        self.video_tree = ttk.Treeview(tree_box, columns=cols, show='headings', selectmode='extended')
+        self.video_tree = ttk.Treeview(tree_box, columns=cols, show='headings', selectmode='extended', height=4)
         for key, title, width in [('status', '状態', 110), ('file', '動画ファイル名', 300),
                                   ('audio', 'BGM除去音声', 260), ('path', 'フルパス', 420)]:
             self.video_tree.heading(key, text=title)
@@ -473,10 +487,10 @@ class AnimeLineFinder(Root):
         self.video_tree.bind('<Control-a>', self.select_all_videos)
         self.video_tree.bind('<Delete>', lambda _e: self.remove_videos())
         ttk.Label(root, text='動画本体は移動・変更しません。生成SRTは作品別の保存フォルダに置きます。\n'
-                             '同名のASSやMKV内のASSは読み込みません。', foreground='#555').pack(anchor='w', pady=(6, 5))
+                             '同名のASSやMKV内のASSは読み込みません。', style='Muted.TLabel').pack(anchor='w', pady=(6, 5))
         buttons = ttk.Frame(root)
         buttons.pack(fill='x', pady=(0, 8))
-        self.run_button = ttk.Button(buttons, text='未処理の動画を文字起こし', command=self.start_transcription)
+        self.run_button = ttk.Button(buttons, text='未処理の動画を文字起こし', command=self.start_transcription, style='Accent.TButton')
         self.run_button.pack(side='left', padx=(0, 5))
         self.redo_button = ttk.Button(buttons, text='選択動画を再文字起こし', command=lambda: self.start_transcription(force=True))
         self.redo_button.pack(side='left', padx=(0, 5))
@@ -495,13 +509,13 @@ class AnimeLineFinder(Root):
         ttk.Label(segment_row, text='文字 ／ 最大').pack(side='left')
         ttk.Spinbox(segment_row, textvariable=self.max_seconds_var, from_=1.0, to=15.0, increment=0.5,
                     width=5).pack(side='left', padx=(4, 4))
-        ttk.Label(segment_row, text='秒（既存SRTは後から調整可。旧SRTの時刻は推定）', foreground='#555').pack(side='left')
+        ttk.Label(segment_row, text='秒（既存SRTは後から調整可。旧SRTの時刻は推定）', style='Muted.TLabel').pack(side='left')
         asr_row = ttk.Frame(root)
         asr_row.pack(fill='x', pady=(0, 4))
         ttk.Label(asr_row, text='Anime Whisperの繰り返し抑制（次回の文字起こしから適用）：').pack(side='left')
         ttk.Combobox(asr_row, textvariable=self.repeat_guard_var, state='readonly', width=6,
                      values=['5', '10', '0']).pack(side='left', padx=(4, 6))
-        ttk.Label(asr_row, text='5=推奨 / 10=弱め / 0=無効。誤認識を防げるとは限りません。', foreground='#555').pack(side='left')
+        ttk.Label(asr_row, text='5=推奨 / 10=弱め / 0=無効。誤認識を防げるとは限りません。', style='Muted.TLabel').pack(side='left')
         vad_row = ttk.Frame(root)
         vad_row.pack(fill='x', pady=(2, 6))
         self.vad_var = tk.BooleanVar(value=bool(self.store.settings.get('vad_enabled', True)))
@@ -510,20 +524,20 @@ class AnimeLineFinder(Root):
         ttk.Label(vad_row, text='判定しきい値：').pack(side='left', padx=(12, 0))
         ttk.Combobox(vad_row, state='readonly', textvariable=self.vad_threshold_var, width=6,
                      values=('0.25', '0.35', '0.45', '0.55', '0.65')).pack(side='left', padx=(3, 6))
-        ttk.Label(vad_row, text='小さいほど小声も拾う／大きいほど発話を厳選。BGMの除去はしません。', foreground='#555').pack(side='left')
+        ttk.Label(vad_row, text='小さいほど小声も拾う／大きいほど発話を厳選。BGMの除去はしません。', style='Muted.TLabel').pack(side='left')
         song_row = ttk.Frame(root)
         song_row.pack(fill='x', pady=(0, 6))
         self.skip_songs_var = tk.BooleanVar(value=bool(self.store.settings.get('skip_songs', True)))
         ttk.Checkbutton(song_row, text='OP・EDなどの歌を字幕にしない（Qwen3-ASRのみ）', variable=self.skip_songs_var).pack(side='left')
         ttk.Label(song_row, text='30秒以上続く歌を判定して除外します。初回は判定用モデル約350MBをダウンロードします。',
-                  foreground='#555').pack(side='left', padx=(8, 0))
+                  style='Muted.TLabel').pack(side='left', padx=(8, 0))
         self.progress_var = tk.DoubleVar(value=0.)
         self.progress_label = tk.StringVar(value='未処理の動画を選択して開始できます。')
         ttk.Label(root, textvariable=self.progress_label).pack(fill='x')
         ttk.Progressbar(root, variable=self.progress_var, maximum=100).pack(fill='x', pady=(4, 7))
         logbox = ttk.Frame(root)
         logbox.pack(fill='both', expand=False)
-        self.log_text = tk.Text(logbox, height=9, wrap='word', font=('Consolas', 9), background='#101828', foreground='#e6edf5', insertbackground='white')
+        self.log_text = tk.Text(logbox, height=6, wrap='word', font=self._soft_theme.small)
         self.log_text.pack(side='left', fill='both', expand=True)
         scrollbar = ttk.Scrollbar(logbox, orient='vertical', command=self.log_text.yview)
         scrollbar.pack(side='right', fill='y')
@@ -537,12 +551,11 @@ class AnimeLineFinder(Root):
 
     def _build_terms(self):
         root = self.tab_terms
-        ttk.Label(root, text='作品別の登場人物名・読み・別名を管理します。検索語に含まれる名前は、登録した他の表記でも検索します（例：ヒバリちゃん→ひばりちゃん・雲雀丘ちゃん）。',
-                  font=('Meiryo UI', 10)).pack(anchor='w', pady=(0, 4))
-        ttk.Label(root, text='※ 公式Anime Whisperには初期プロンプトを渡しません（モデル作者の推奨）。Purfview使用時のみ認識ヒントに利用します。', foreground='#666').pack(anchor='w', pady=(0, 8))
+        ttk.Label(root, text='作品別の登場人物名・読み・別名を管理します。検索語に含まれる名前は、登録した他の表記でも検索します（例：ヒバリちゃん→ひばりちゃん・雲雀丘ちゃん）。').pack(anchor='w', pady=(0, 4))
+        ttk.Label(root, text='※ 公式Anime Whisperには初期プロンプトを渡しません（モデル作者の推奨）。Purfview使用時のみ認識ヒントに利用します。', style='Muted.TLabel').pack(anchor='w', pady=(0, 8))
         box = ttk.Frame(root)
         box.pack(fill='both', expand=True)
-        self.terms_tree = ttk.Treeview(box, show='headings', columns=('name', 'reading', 'aliases'), selectmode='extended')
+        self.terms_tree = ttk.Treeview(box, show='headings', columns=('name', 'reading', 'aliases'), selectmode='extended', height=6)
         for col, title, width in [('name', '正式表記', 230), ('reading', '読み', 240), ('aliases', '別表記・呼び名', 500)]:
             self.terms_tree.heading(col, text=title)
             self.terms_tree.column(col, width=width, stretch=(col == 'aliases'))
@@ -553,18 +566,18 @@ class AnimeLineFinder(Root):
         self.terms_tree.bind('<Double-1>', lambda _e: self.edit_term())
         actions = ttk.Frame(root)
         actions.pack(fill='x', pady=(9, 0))
-        ttk.Button(actions, text='登録', command=self.add_term).pack(side='left', padx=(0, 5))
+        ttk.Button(actions, text='登録', command=self.add_term, style='Accent.TButton').pack(side='left', padx=(0, 5))
         ttk.Button(actions, text='編集（ダブルクリック）', command=self.edit_term).pack(side='left', padx=(0, 5))
         ttk.Button(actions, text='削除', command=self.remove_terms).pack(side='left')
         ttk.Separator(actions, orient='vertical').pack(side='left', fill='y', padx=12)
         self.wiki_import_button = ttk.Button(actions, text='Wikipediaから取得', command=lambda: self.start_term_import('Wikipedia'))
         self.wiki_import_button.pack(side='left', padx=(0, 5))
         self.term_info = tk.StringVar(value='')
-        ttk.Label(root, textvariable=self.term_info, foreground='#555').pack(anchor='e', pady=(5, 0))
+        ttk.Label(root, textvariable=self.term_info, style='Muted.TLabel').pack(anchor='e', pady=(5, 0))
 
     def _build_settings(self):
         root = self.tab_settings
-        ttk.Label(root, text='ローカル音声認識の設定', font=('Meiryo UI', 12, 'bold')).pack(anchor='w', pady=(0, 9))
+        ttk.Label(root, text='ローカル音声認識の設定', font=self._soft_theme.bold).pack(anchor='w', pady=(0, 4))
         self.engine_var = tk.StringVar(value=ENGINE_ANIME)
         self.exe_var = tk.StringVar()
         self.model_var = tk.StringVar()
@@ -574,14 +587,14 @@ class AnimeLineFinder(Root):
         ttk.Label(root, text='文字起こしエンジン').pack(anchor='w')
         engine_picker = ttk.Combobox(root, textvariable=self.engine_var, state='readonly',
                                      values=[ENGINE_QWEN, ENGINE_ANIME, ENGINE_PURFVIEW])
-        engine_picker.pack(fill='x', pady=(3, 11))
+        engine_picker.pack(fill='x', pady=(2, 6))
         engine_picker.bind('<<ComboboxSelected>>', lambda _e: self.toggle_engine_ui())
 
-        self.anime_box = ttk.LabelFrame(root, text='公式 Anime Whisper（litagin/anime-whisper）', padding=11)
+        self.anime_box = ttk.LabelFrame(root, text='公式 Anime Whisper（litagin/anime-whisper）', padding=6)
 
         ttk.Label(self.anime_box, text='Subtitle Editは不要です。初回に一度だけ専用Python環境を導入します。\n'
                   'モデル（約3GB）は初回の文字起こし時に自動取得します。以後はローカルで再利用します。',
-                  foreground='#555').pack(anchor='w')
+                  style='Muted.TLabel').pack(anchor='w')
         row = ttk.Frame(self.anime_box)
         row.pack(fill='x', pady=(8, 0))
         ttk.Button(row, text='Anime Whisper実行環境を導入（初回のみ）',
@@ -591,31 +604,31 @@ class AnimeLineFinder(Root):
         ttk.Label(self.anime_box,
                   text='GPU対応PyTorch・Transformers・FFmpegを専用環境へ導入します（大容量）。\n'
                        '公式モデルの警告に従い、固有名詞辞書を初期プロンプトとしては渡しません。',
-                  foreground='#555').pack(anchor='w', pady=(9, 0))
+                  style='Muted.TLabel').pack(anchor='w', pady=(9, 0))
 
         self.qwen_model_var = tk.StringVar(value=QWEN_MODEL_LABELS['anime'])
-        self.qwen_box = ttk.LabelFrame(root, text='Qwen3-ASR ＋ Qwen3-ForcedAligner', padding=11)
+        self.qwen_box = ttk.LabelFrame(root, text='Qwen3-ASR ＋ Qwen3-ForcedAligner', padding=6)
         ttk.Label(self.qwen_box, text='認識モデル').pack(anchor='w')
         ttk.Combobox(self.qwen_box, textvariable=self.qwen_model_var, state='readonly',
                      values=list(QWEN_MODEL_LABELS.values())).pack(fill='x', pady=(3, 6))
         ttk.Label(self.qwen_box, text='字幕の時刻はForcedAlignerが音声から推定します（文字数による推定ではありません）。\n'
                   'Anime Whisperとは別の専用Python環境を使うため、既存環境には影響しません。\n'
                   'モデル（合計約5GB）は初回の文字起こし時に自動取得します。追加学習版のライセンスはモデルページを確認してください。',
-                  foreground='#555').pack(anchor='w')
+                  style='Muted.TLabel').pack(anchor='w')
         row = ttk.Frame(self.qwen_box)
         row.pack(fill='x', pady=(8, 0))
         ttk.Button(row, text='Qwen3-ASR実行環境を導入（初回のみ）',
                    command=self.install_qwen).pack(side='left', padx=(0, 6))
         ttk.Button(row, text='導入状態を確認', command=self.check_qwen_env).pack(side='left')
 
-        self.purfview_box = ttk.LabelFrame(root, text='Purfviewエンジン（従来方式）', padding=11)
+        self.purfview_box = ttk.LabelFrame(root, text='Purfviewエンジン（従来方式）', padding=6)
         self.model_combo = None
         for label, var, typ in [
                 ('Whisperエンジン（faster-whisper-xxl.exe）', self.exe_var, 'file'),
                 ('モデル格納フォルダ（_models）', self.model_dir_var, 'dir'),
                 ('モデル名（例：anime.ja）', self.model_var, 'model')]:
             one = ttk.Frame(self.purfview_box)
-            one.pack(fill='x', pady=(0, 5))
+            one.pack(fill='x', pady=(0, 3))
             ttk.Label(one, text=label).pack(anchor='w')
             fields = ttk.Frame(one)
             fields.pack(fill='x')
@@ -636,31 +649,31 @@ class AnimeLineFinder(Root):
             ('FFmpeg（省略可能。未設定ならAnime Whisper用の内蔵FFmpegを利用）', self.ffmpeg_var),
         ]:
             row = ttk.Frame(root)
-            row.pack(fill='x', pady=(9, 0))
+            row.pack(fill='x', pady=(4, 0))
             ttk.Label(row, text=label).pack(anchor='w')
             inside = ttk.Frame(row)
             inside.pack(fill='x')
             ttk.Entry(inside, textvariable=var).pack(side='left', fill='x', expand=True)
             ttk.Button(inside, text='参照', command=lambda v=var: self.browse_setting(v, 'file')).pack(side='left', padx=(5, 0))
-        reaper_box = ttk.LabelFrame(root, text='REAPER連携（セリフ検索の「♪ REAPERへ」）', padding=9)
-        reaper_box.pack(fill='x', pady=(12, 0))
+        reaper_box = ttk.LabelFrame(root, text='REAPER連携（セリフ検索の「♪ REAPERへ」）', padding=6)
+        reaper_box.pack(fill='x', pady=(8, 0))
         self.reaper_autostart_var = tk.BooleanVar(value=bool(self.store.settings.get('reaper_autostart', True)))
         row = ttk.Frame(reaper_box)
         row.pack(fill='x')
         ttk.Checkbutton(row, text='REAPER起動時に「ドロップ位置に配置」スクリプトを自動で動かす',
                         variable=self.reaper_autostart_var, command=self.toggle_reaper_autostart).pack(side='left')
         self.reaper_autostart_label = tk.StringVar(value='')
-        ttk.Label(row, textvariable=self.reaper_autostart_label, foreground='#555').pack(side='left', padx=(6, 0))
+        ttk.Label(row, textvariable=self.reaper_autostart_label, style='Muted.TLabel').pack(side='left', padx=(6, 0))
         row = ttk.Frame(reaper_box)
         row.pack(fill='x', pady=(5, 0))
         ttk.Button(row, text='スクリプトの場所を開く', command=self.reveal_reaper_script).pack(side='left')
         ttk.Button(row, text='REAPERの設定フォルダを指定', command=self.choose_reaper_dir).pack(side='left', padx=(5, 0))
         ttk.Label(row, text='ドロップした位置にセリフを置くためのスクリプトです。設定フォルダの指定はポータブル版のREAPERなどで使います。',
-                  foreground='#555').pack(side='left', padx=(8, 0))
-        ttk.Button(root, text='設定を保存', command=self.save_settings).pack(anchor='w', pady=(12, 0))
+                  style='Muted.TLabel').pack(side='left', padx=(8, 0))
+        ttk.Button(root, text='設定を保存', command=self.save_settings, style='Accent.TButton').pack(anchor='w', pady=(8, 0))
         ttk.Label(root, text='既存の動画・SRT・登録した固有名詞はそのまま引き継ぎます。\n'
                   '字幕保存先：%LOCALAPPDATA%\\AnimeLineFinder\\works\\作品ID\\srt （Windows）',
-                  foreground='#555').pack(anchor='w', pady=(8, 0))
+                  style='Muted.TLabel').pack(anchor='w', pady=(4, 0))
         self.toggle_engine_ui()
 
     def toggle_engine_ui(self):
@@ -1514,23 +1527,73 @@ class AnimeLineFinder(Root):
             self.after_cancel(self.search_after_id)
         self.search_after_id = self.after(240, self.run_search)
 
+    def search_project_ids(self) -> list[str] | None:
+        """None = only the open project. Unticked projects are remembered as excluded,
+        so a newly added project is searched too."""
+        if not self.multi_project_var.get():
+            return None
+        excluded = set(self.store.settings.get('search_excluded_projects', []))
+        return [p['id'] for p in self.store.catalog['projects'] if p['id'] not in excluded]
+
+    def _fill_search_projects_menu(self):
+        menu = self.search_projects_menu
+        menu.delete(0, 'end')
+        excluded = set(self.store.settings.get('search_excluded_projects', []))
+        self._search_project_vars = {}
+        menu.add_command(label='すべて選択', command=lambda: self._set_search_excluded([]))
+        menu.add_command(label='開いている作品だけ', command=lambda: self._set_search_excluded(
+            [p['id'] for p in self.store.catalog['projects'] if p['id'] != self.store.project_id]))
+        menu.add_separator()
+        for project in self.store.catalog['projects']:
+            var = tk.BooleanVar(value=project['id'] not in excluded)
+            self._search_project_vars[project['id']] = var
+            menu.add_checkbutton(label=project['name'], variable=var, command=self._search_projects_ticked)
+
+    def _search_projects_ticked(self):
+        self._set_search_excluded([ident for ident, var in self._search_project_vars.items() if not var.get()])
+
+    def _set_search_excluded(self, excluded):
+        self.store.settings['search_excluded_projects'] = list(excluded)
+        self.store.save_settings()
+        if not self.multi_project_var.get():
+            self.multi_project_var.set(True)
+            self.store.settings['search_multi_project'] = True
+            self.store.save_settings()
+        self.run_search()
+
+    def _search_option_changed(self):
+        self.store.settings['search_regex'] = bool(self.regex_var.get())
+        self.store.settings['search_multi_project'] = bool(self.multi_project_var.get())
+        self.store.save_settings()
+        self.run_search()
+
     def run_search(self):
         self.search_after_id = None
         query = self.query_var.get().strip()
         self.search_tree.delete(*self.search_tree.get_children())
         self.search_rows = []
-        rows = self.store.results(query, limit=(5000 if query else None), use_aliases=not self.exact_only_var.get())
+        project_ids = self.search_project_ids()
+        try:
+            rows = self.store.results(query, limit=(5000 if query else None), use_aliases=not self.exact_only_var.get(),
+                                      project_ids=project_ids, regex=self.regex_var.get())
+        except ValueError as exc:
+            self.search_count.set(str(exc))
+            self._set_detail('')
+            self.adjustment_label.set('未選択')
+            return
         if self.hide_suspect_var.get():
             rows = [r for r in rows if not r.get('suspect')]
         self.search_rows = rows
         for i, result in enumerate(rows):
             flagged = result.get('suspect', False)
             self.search_tree.insert('', 'end', iid=str(i),
-                                    values=('⚠' if flagged else '', result['episode'],
+                                    values=('⚠' if flagged else '',
+                                            f"{result['project_name']} / {result['episode']}" if project_ids is not None else result['episode'],
                                             format_time(result['start']), result['text']),
                                     tags=('suspect',) if flagged else ())
-        self.search_count.set((f'検索結果：{len(rows)}件' + ('（上限5000件）' if len(rows) == 5000 else ''))
-                              if query else f'全セリフ：{len(rows)}件（検索欄に入力すると絞り込み）')
+        scope = f'{len(project_ids)}作品・' if project_ids is not None else ''
+        self.search_count.set((f'検索結果：{scope}{len(rows)}件' + ('（上限5000件）' if len(rows) == 5000 else ''))
+                              if query else f'全セリフ：{scope}{len(rows)}件（検索欄に入力すると絞り込み）')
         self._set_detail('')
         self.adjustment_label.set('未選択')
 
@@ -1553,8 +1616,9 @@ class AnimeLineFinder(Root):
         return rows
 
     def _drag_handle(self, parent, text, target):
-        handle = tk.Label(parent, text=text, relief='raised', borderwidth=1, padx=10, pady=3,
-                          background='#e6ecf7', cursor='fleur' if HAS_DND else 'hand2')
+        handle = tk.Label(parent, text=text, relief='flat', borderwidth=0, padx=12, pady=6,
+                          background=soft_theme.ACCENT_SOFT, foreground=soft_theme.INK,
+                          highlightthickness=1, highlightbackground=soft_theme.BORDER_STRONG, cursor='fleur' if HAS_DND else 'hand2')
         handle.pack(side='left', padx=(4, 0))
         if HAS_DND:
             handle.drag_source_register(1, DND_FILES)
@@ -1664,7 +1728,15 @@ class AnimeLineFinder(Root):
         if target == 'reaper':
             path = write_handoff(folder, stem, '.RTrackTemplate', reaper_track_template(clips, self.store.project['name']))
         else:
-            path = write_handoff(folder, stem, '.object', aviutl_object(clips, fps))
+            separate = aviutl_separate_setting()
+            if separate:
+                # A side the file does not have gets no object; unreadable files count as having both.
+                ffmpeg = self.store.settings.get('ffmpeg', '') or find_ffmpeg(self.store.settings.get('exe', ''))
+                for clip in clips:
+                    streams = media_streams(ffmpeg, clip['path'])
+                    if streams:
+                        clip['has_video'], clip['has_audio'] = streams
+            path = write_handoff(folder, stem, '.object', aviutl_object(clips, fps, separate))
         return path, sorted(set(notes))
 
     def _drag_init(self, target):
@@ -1723,16 +1795,21 @@ class AnimeLineFinder(Root):
         if not self.search_rows:
             messagebox.showinfo('CSV出力', '先に検索してください。')
             return
+        # Several selected lines: export only those. Otherwise every displayed result.
+        selected = self.selected_results()
+        rows = selected if len(selected) > 1 else self.search_rows
+        prefix = '複数作品' if self.search_project_ids() is not None else self.store.project['name']
+        prefix = re.sub(r'[<>:"/\\|?*]', '_', prefix)
         filename = filedialog.asksaveasfilename(defaultextension='.csv', filetypes=[('CSV', '*.csv')],
-                                                 initialfile=f'{self.store.project["name"]}_検索結果.csv')
+                                                 initialfile=f'{prefix}_検索結果.csv')
         if not filename:
             return
-        with open(filename, 'w', encoding='utf-8-sig', newline='') as f:
-            w = csv.writer(f)
-            w.writerow(['話数 / ファイル名', '時刻', 'セリフ', '前後のセリフ', '動画のパス'])
-            for x in self.search_rows:
-                w.writerow([x['episode'], format_time(x['start'], True), x['text'], x['context'], x['video']])
-        self.status_var.set(f'検索結果を保存しました：{filename}')
+        try:
+            count = write_results_csv(filename, rows)
+        except OSError as exc:
+            messagebox.showerror('CSV出力', f'保存できませんでした：{exc}')
+            return
+        self.status_var.set(f'検索結果{count}件を保存しました：{filename}')
 
     def _preroll(self) -> float:
         try:

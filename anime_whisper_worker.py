@@ -181,10 +181,14 @@ def get_pipeline(cache_dir: Path):
     print(f'モデル: {MODEL_ID}（公式オリジナル / Transformers）', flush=True)
     print('初回は約3GBのモデルデータをダウンロードします。', flush=True)
     # No initial_prompt. Avoid trust_remote_code.
+    # Same store as Qwen3-ASR (HF_HOME/hub), so every model lives in one place.
+    # A model already downloaded by v1.8.0 or earlier stays where it is and is reused.
+    old_store = cache_dir / ('models--' + MODEL_ID.replace('/', '--'))
+    store = cache_dir if (old_store / 'snapshots').is_dir() else cache_dir / 'hub'
     pipe = pipeline('automatic-speech-recognition', model=MODEL_ID,
                     device=device, dtype=dtype,
                     batch_size=1,
-                    model_kwargs={'cache_dir': str(cache_dir), 'use_safetensors': True})
+                    model_kwargs={'cache_dir': str(store), 'use_safetensors': True})
     return pipe
 
 

@@ -3,6 +3,7 @@ No network operations are performed by this module.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -284,42 +285,153 @@ def expansions(query: str, terms: list[dict]) -> list[str]:
     return result
 
 
-def search_cues(cues: list[Cue], phrase: str, terms: list[dict], window: int = 1) -> list[dict]:
-    """Include adjacent SRT segments so searches can cross a segment boundary."""
-    patterns = expansions(phrase, terms)
-    if not patterns:
-        return []
-    found = []
-    seen = set()
-    for index, cue in enumerate(cues):
-        lo, hi = max(0, index - window), min(len(cues), index + window + 1)
-        merged = ''.join(normalize(c.text) for c in cues[lo:hi])
-        # A match may be found in several overlapping windows; choose earliest cue
-        # carrying any part of matching phrase and deduplicate nearby observations.
-        # Every occurrence of every spelling counts: neighbouring cues may use two
-        # different spellings (ひばりちゃん / ヒバリちゃん), or the same one twice.
+class CueIndex:
+    """Parsed SRT with every line normalized once.
+
+    ``joined`` is all normalized lines concatenated (exactly what the old
+    per-window merging produced) and ``offsets[k]`` is where line ``k`` starts
+    in it, so a match position maps back to its line with one bisect.
+    """
+
+    def __init__(self, cues: list[Cue]):
+        self.cues = cues
+        self.norms = [normalize(c.text) for c in cues]
+        self.offsets = [0]
+        for text in self.norms:
+            self.offsets.append(self.offsets[-1] + len(text))
+        self.joined = ''.join(self.norms)
+        self._warnings: dict[int, str] | None = None
+
+    @property
+    def warnings(self) -> dict[int, str]:
+        if self._warnings is None:
+            self._warnings = cue_suspicion(self.cues)
+        return self._warnings
+
+    def cue_at(self, position: int) -> int:
+        # bisect_right skips lines whose normalized text is empty.
+        return bisect.bisect_right(self.offsets, position) - 1
+
+    def row(self, index: int) -> dict:
+        cues = self.cues
+        cue = cues[index]
+        return {'start': cue.start, 'end': cue.end, 'text': cue.text,
+                'context': ' / '.join(c.text for c in cues[max(0, index - 1):min(len(cues), index + 2)]),
+                '_first': index}
+
+    def find_literal(self, patterns: Iterable[str], window: int = 1) -> list[int]:
+        """Lines where any pattern starts. A match may run over neighbouring lines
+        as long as it fits in ``2*window+1`` consecutive lines (the old sliding window)."""
+        span = 2 * max(0, int(window))
+        joined = self.joined
+        hits = set()
         for p in patterns:
-            at = merged.find(p)
+            if not p:
+                continue
+            at = joined.find(p)
             while at >= 0:
-                pos = 0
-                first = lo
-                for k in range(lo, hi):
-                    last = pos + len(normalize(cues[k].text))
-                    if at < last:
-                        first = k
-                        break
-                    pos = last
-                if first not in seen:
-                    seen.add(first)
-                    found.append({'start': cues[first].start, 'end': cues[first].end,
-                                  'text': cues[first].text, 'context': ' / '.join(c.text for c in cues[max(0, first-1):min(len(cues), first+2)]),
-                                  '_first': first})
-                at = merged.find(p, at + 1)
-    # Different patterns can find identical cue. Prevent a clutter of near-identical matches.
-    unique = {}
-    for f in found:
-        unique.setdefault(f['_first'], f)
-    return [v for _, v in sorted(unique.items())]
+                first = self.cue_at(at)
+                if self.cue_at(at + len(p) - 1) - first <= span:
+                    hits.add(first)
+                at = joined.find(p, at + 1)
+        return sorted(hits)
+
+    def find_regex(self, regex: 're.Pattern[str]', window: int = 1) -> list[int]:
+        """Regular expression over runs of ``2*window+1`` lines, each run starting at
+        a line, so '^' means the start of a line. Empty matches are ignored."""
+        size = 2 * max(0, int(window)) + 1
+        n = len(self.cues)
+        hits = set()
+        for lo in range(n):
+            if not self.norms[lo]:
+                continue
+            base = self.offsets[lo]
+            text = self.joined[base:self.offsets[min(n, lo + size)]]
+            for m in regex.finditer(text):
+                if m.end() > m.start():
+                    hits.add(self.cue_at(base + m.start()))
+        return sorted(hits)
+
+
+def compile_query_regex(query: str) -> 're.Pattern[str]':
+    """User regex, matched against normalized text (NFKC, case-insensitive, no spaces).
+
+    Full-width symbols become ASCII (｜ → |), and literal spaces are dropped because
+    the searched text has none. Raises ValueError with a readable message.
+    """
+    pattern = ''.join(unicodedata.normalize('NFKC', query).split())
+    if not pattern:
+        raise ValueError('正規表現が空です')
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f'正規表現の書き方が正しくありません：{exc}') from None
+
+
+def search_cues(cues: list[Cue] | CueIndex, phrase: str, terms: list[dict], window: int = 1,
+                regex: bool = False) -> list[dict]:
+    """Include adjacent SRT segments so searches can cross a segment boundary.
+
+    Results are ordered by line, one per line (the earliest line carrying the
+    start of a match), each with its previous/next line as context.
+    """
+    index = cues if isinstance(cues, CueIndex) else CueIndex(list(cues))
+    if regex:
+        if not phrase.strip():
+            return []
+        found = index.find_regex(compile_query_regex(phrase), window)
+    else:
+        patterns = expansions(phrase, terms)
+        if not patterns:
+            return []
+        found = index.find_literal(patterns, window)
+    return [index.row(i) for i in found]
+
+
+class SrtCache:
+    """Parsed subtitles kept between searches; reread when mtime or size changes."""
+
+    def __init__(self):
+        self._items: dict[str, tuple[tuple[int, int], CueIndex]] = {}
+
+    def get(self, path: Path) -> CueIndex:
+        st = path.stat()
+        key = os.path.normcase(str(path))
+        stamp = (st.st_mtime_ns, st.st_size)
+        item = self._items.get(key)
+        if item is not None and item[0] == stamp:
+            return item[1]
+        index = CueIndex(read_srt(path))
+        self._items[key] = (stamp, index)
+        return index
+
+    def forget(self, path: Path | None = None) -> None:
+        if path is None:
+            self._items.clear()
+        else:
+            self._items.pop(os.path.normcase(str(path)), None)
+
+    def __len__(self):
+        return len(self._items)
+
+
+CSV_HEADER = ['作品', '話数 / ファイル名', '開始', '終了', 'セリフ', '前後のセリフ', '確認（疑わしい理由）', '動画のパス', 'BGM除去音声のパス']
+
+
+def write_results_csv(path: Path | str, rows: Iterable[dict]) -> int:
+    """Search results as CSV (UTF-8 with BOM so Excel opens Japanese correctly)."""
+    import csv
+    count = 0
+    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADER)
+        for x in rows:
+            w.writerow([x.get('project_name', ''), x.get('episode', ''),
+                        format_time(x['start'], True), format_time(x.get('end', x['start']), True),
+                        x.get('text', ''), x.get('context', ''), x.get('suspect_reason', ''),
+                        x.get('video', ''), x.get('audio', '')])
+            count += 1
+    return count
 
 
 def save_json(path: Path, obj: Any) -> None:
@@ -347,6 +459,7 @@ class Store:
         self.settings.setdefault('engine', 'anime_whisper')
         self.project: dict | None = None
         self.project_id = ''
+        self.srt_cache = SrtCache()
         if not self.catalog.get('projects'):
             self.create_project('サンプル作品', SAMPLE_TERMS)
         else:
@@ -441,10 +554,19 @@ class Store:
             self.save_project()
         return count
 
-    def srt_path(self, video_path: str) -> Path:
+    def srt_path(self, video_path: str, project_id: str | None = None) -> Path:
         stem = re.sub(r'[<>:"/\\|?*]', '_', Path(video_path).stem)[:60]
         ident = hashlib.sha1(os.path.normcase(video_path).encode('utf-8')).hexdigest()[:12]
-        return self.project_dir() / 'srt' / f'{stem}_{ident}.srt'
+        return self.project_dir(project_id) / 'srt' / f'{stem}_{ident}.srt'
+
+    def project_name(self, ident: str) -> str:
+        return next((x['name'] for x in self.catalog['projects'] if x['id'] == ident), '')
+
+    def project_data(self, ident: str | None) -> dict:
+        """The open project itself, or another project's saved data (read only copy)."""
+        if not ident or ident == self.project_id:
+            return self.project
+        return load_json(self.project_dir(ident) / 'project.json', {'name': self.project_name(ident), 'videos': [], 'terms': []})
 
     def import_srt(self, video: dict, selected_srt: Path):
         cues = read_srt(selected_srt)
@@ -457,46 +579,64 @@ class Store:
         self.save_project()
 
     def get_playback_adjustment(self, row: dict) -> float:
+        # Rows from a multi-project search keep the adjustment of their own project.
         key = cue_identity(row['video'], row['start'], row['text'])
-        return float(self.project.get('playback_adjustments', {}).get(key, 0.))
+        project = self.project_data(row.get('project_id'))
+        return float(project.get('playback_adjustments', {}).get(key, 0.))
 
     def set_playback_adjustment(self, row: dict, adjustment: float) -> None:
         key = cue_identity(row['video'], row['start'], row['text'])
-        corrections = self.project.setdefault('playback_adjustments', {})
+        ident = row.get('project_id') or self.project_id
+        project = self.project_data(ident)
+        corrections = project.setdefault('playback_adjustments', {})
         value = max(-30., min(30., round(float(adjustment), 2)))
         if abs(value) < 0.001:
             corrections.pop(key, None)
         else:
             corrections[key] = value
-        self.save_project()
+        if project is self.project:
+            self.save_project()
+        else:
+            save_json(self.project_dir(ident) / 'project.json', project)
 
-    def results(self, phrase: str, limit: int = 5000, use_aliases: bool = True) -> list[dict]:
+    def results(self, phrase: str, limit: int | None = 5000, use_aliases: bool = True,
+                project_ids: Iterable[str] | None = None, regex: bool = False) -> list[dict]:
+        """Search lines of the open project, or of several projects (``project_ids``).
+
+        Each project uses its own names/aliases. Parsed subtitles are cached and
+        reread only when a file's modification time or size changes.
+        Raises ValueError for an invalid regular expression.
+        """
+        if regex and phrase.strip():
+            compile_query_regex(phrase)  # Report a bad pattern even if nothing is searched.
+        idents = [self.project_id] if project_ids is None else list(dict.fromkeys(project_ids))
         rows = []
-        for video in self.project['videos']:
-            srt = self.srt_path(video['path'])
-            if not srt.exists():
-                continue
-            try:
-                cues = read_srt(srt)
-                warnings = cue_suspicion(cues)
+        for ident in idents:
+            project = self.project_data(ident)
+            name = project.get('name') or self.project_name(ident)
+            terms = project.get('terms', []) if use_aliases else []
+            for video in project.get('videos', []):
+                srt = self.srt_path(video['path'], ident)
+                try:
+                    index = self.srt_cache.get(srt)
+                except FileNotFoundError:
+                    self.srt_cache.forget(srt)
+                    continue
+                except (OSError, ValueError, UnicodeError):
+                    continue
                 if not phrase.strip():
-                    matching = [
-                        {'start': cue.start, 'end': cue.end, 'text': cue.text,
-                         'context': ' / '.join(x.text for x in cues[max(0, i-1):i+2]),
-                         '_first': i}
-                        for i, cue in enumerate(cues)
-                    ]
+                    matching = [index.row(i) for i in range(len(index.cues))]
                 else:
-                    matching = search_cues(cues, phrase, self.project['terms'] if use_aliases else [])
+                    matching = search_cues(index, phrase, terms, regex=regex)
+                warnings = index.warnings if matching else {}
                 for r in matching:
                     reason = warnings.get(r.get('_first', -1), '')
                     rows.append({**r, 'video': video['path'], 'audio': video.get('audio', ''), 'srt': str(srt),
                                  'episode': Path(video['path']).stem,
+                                 'project_id': ident, 'project_name': name,
                                  'suspect_reason': reason, 'suspect': bool(reason)})
                     if limit is not None and len(rows) >= limit:
                         return rows
-            except (OSError, ValueError, UnicodeError):
-                continue
         return rows
 
 

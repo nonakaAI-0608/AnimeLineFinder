@@ -124,30 +124,106 @@ def reaper_track_template(clips: list[dict], track_name: str = 'AnimeLineFinder'
     return '\n'.join(lines) + '\n'
 
 
-def aviutl_object(clips: list[dict], fps: float) -> str:
-    """AviUtl2 object file with a 動画ファイル object per clip, placed one after another.
+def media_streams(ffmpeg: str, path: str | Path) -> tuple[bool, bool] | None:
+    """(has video, has audio) from FFmpeg's banner, or None when it cannot be read.
+
+    Cover art (attached pic) is not counted as video. Results are remembered until the file changes.
+    """
+    if not ffmpeg or not Path(ffmpeg).is_file():
+        return None
+    try:
+        stat = os.stat(path)
+        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        if key in _streams_cache:
+            return _streams_cache[key]
+        done = subprocess.run([ffmpeg, '-hide_banner', '-i', str(path)], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    result = parse_streams(done.stderr.decode('utf-8', 'replace'))
+    if result:
+        _streams_cache[key] = result
+    return result
+
+
+_streams_cache: dict[tuple, tuple[bool, bool]] = {}
+
+
+def parse_streams(banner: str) -> tuple[bool, bool] | None:
+    """(has video, has audio) from the text of `ffmpeg -i`, or None when it lists neither."""
+    kinds = [m.group(1) for m in re.finditer(r'^\s*Stream #\d+:\d+.*?: (Video|Audio): .*$', banner, re.M)
+             if '(attached pic)' not in m.group(0)]
+    return ('Video' in kinds, 'Audio' in kinds) if kinds else None
+
+
+def aviutl_separate_setting(ini: Path | None = None) -> bool:
+    """AviUtl2's "separate the audio when a video file is dropped" setting; True when unreadable.
+
+    AviUtl2 does not apply it to dropped .object files, so the file itself has to be written that way.
+    """
+    ini = ini or Path(os.environ.get('ProgramData') or r'C:\ProgramData') / 'aviutl2' / 'aviutl2.ini'
+    try:
+        m = re.search(rb'^SeparateVideoAudio=(\d+)', ini.read_bytes(), re.M)
+    except OSError:
+        return True
+    return m is None or m.group(1) != b'0'
+
+
+def aviutl_object(clips: list[dict], fps: float, separate: bool = False) -> str:
+    """AviUtl2 object file with the clips placed one after another.
 
     The play position is a fixed start (移動無し), so the clip plays at normal speed even if
     the project's frame rate differs from `fps`; only the object length depends on it.
+
+    separate=False: one 動画ファイル + 映像再生 object per clip (picture and sound together).
+    separate=True: the picture (動画ファイル + 標準描画, which is silent) on layer 0 and the sound
+    (音声ファイル + 音声再生) on layer 1, the same pair AviUtl2 makes when it separates a video.
+    Clips may carry 'has_video' / 'has_audio' (default: both, or sound only for audio files);
+    a missing side gets no object.
     """
-    def body(prefix: str, clip: dict) -> list[str]:
-        return [f'[{prefix}.0]', 'effect.name=動画ファイル', f'再生位置={max(0.0, clip["offset"]):.3f}',
-                '再生速度=100.00', f'ファイル={clip["path"]}', 'トラック=0', 'ループ再生=0', '音声付き=1',
+    def source(clip: dict) -> list[str]:
+        return [f'再生位置={max(0.0, clip["offset"]):.3f}', '再生速度=100.00', f'ファイル={clip["path"]}',
+                'トラック=0', 'ループ再生=0']
+
+    def video(prefix: str, clip: dict, sound: bool = True) -> list[str]:
+        return [f'[{prefix}.0]', 'effect.name=動画ファイル', *source(clip), f'音声付き={int(sound)}',
                 'YUV=', 'fps調整=0',
-                f'[{prefix}.1]', 'effect.name=映像再生', 'X=0.00', 'Y=0.00', 'Z=0.00', '拡大率=100.000',
-                '透明度=0.00', '合成モード=通常', '音量=100.00', '左右=0.00']
+                f'[{prefix}.1]', 'effect.name=' + ('標準描画' if separate and sound else '映像再生'),
+                'X=0.00', 'Y=0.00', 'Z=0.00', '拡大率=100.000', '透明度=0.00', '合成モード=通常',
+                *([] if separate and sound else ['音量=100.00', '左右=0.00'])]
+
+    def silent_video(prefix: str, clip: dict) -> list[str]:
+        return video(prefix, clip, False)
+
+    def audio(prefix: str, clip: dict) -> list[str]:
+        return [f'[{prefix}.0]', 'effect.name=音声ファイル', *source(clip),
+                f'[{prefix}.1]', 'effect.name=音声再生', '音量=100.00', '左右=0.00']
 
     gap = round(CLIP_GAP * fps)
-    lines: list[str] = []
+    objects = []  # (layer, frame range, body function, clip)
     frame = 0
-    for i, clip in enumerate(clips):
+    for clip in clips:
         count = max(1, round(clip['length'] * fps))
         span = f'frame={frame},{frame + count - 1}'
-        if len(clips) == 1:
+        if not separate:
+            objects.append((0, span, video, clip))
+        else:
+            has_video = clip.get('has_video', Path(clip['path']).suffix.lower() not in AUDIO_EXTS)
+            has_audio = clip.get('has_audio', True)
+            if has_video:
+                objects.append((0, span, video if has_audio else silent_video, clip))
+            if has_audio or not has_video:
+                objects.append((1, span, audio, clip))
+        frame += count + gap
+    if all(layer == 1 for layer, *_ in objects):  # sound only: start on the drop layer itself
+        objects = [(0, *rest) for _layer, *rest in objects]
+    lines: list[str] = []
+    for i, (layer, span, body, clip) in enumerate(objects):
+        if len(objects) == 1:
             lines += ['[Object]', span] + body('Object', clip)
         else:
-            lines += [f'[{i}]', 'layer=0', span] + body(str(i), clip)
-        frame += count + gap
+            lines += [f'[{i}]', f'layer={layer}', span] + body(str(i), clip)
     return '\r\n'.join(lines) + '\r\n'
 
 
@@ -220,9 +296,13 @@ def set_reaper_autostart(resource_dir: Path, script: Path, enabled: bool) -> boo
     """
     startup = resource_dir / 'Scripts' / '__startup.lua'
     try:
-        old = startup.read_text(encoding='utf-8-sig')
+        raw = startup.read_bytes()
     except FileNotFoundError:
-        old = ''
+        raw = b''
+    # Decode without newline translation: read_text() turned CRLF into LF, so the whole
+    # file used to be rewritten with LF on every change. Keep its line ends and BOM.
+    bom = raw.startswith(b'\xef\xbb\xbf')
+    old = raw.decode('utf-8-sig', errors='surrogateescape')
     newline = '\r\n' if '\r\n' in old else '\n'
     lines = [l for l in old.splitlines() if not _is_our_line(l)]
     while lines and not lines[-1].strip():
@@ -235,6 +315,6 @@ def set_reaper_autostart(resource_dir: Path, script: Path, enabled: bool) -> boo
     if new == old:
         return False
     startup.parent.mkdir(parents=True, exist_ok=True)
-    with open(startup, 'w', encoding='utf-8', newline='') as f:
+    with open(startup, 'w', encoding='utf-8-sig' if bom else 'utf-8', newline='', errors='surrogateescape') as f:
         f.write(new)
     return True
